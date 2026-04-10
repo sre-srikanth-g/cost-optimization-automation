@@ -1,0 +1,186 @@
+{
+  "Comment": "Cost Optimization Pipeline — Collect → Classify → Approve → Execute → Report",
+  "StartAt": "CollectMetrics",
+  "States": {
+
+    "CollectMetrics": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CollectMetricsLambdaArn}",
+        "Payload.$": "$"
+      },
+      "ResultPath": "$.collect_result",
+      "Next": "ClassifyResources",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+
+    "ClassifyResources": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ClassifyResourcesLambdaArn}",
+        "Payload.$": "$.collect_result.Payload"
+      },
+      "ResultPath": "$.classify_result",
+      "Next": "HasActionableResources",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+
+    "HasActionableResources": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Comment": "Skip execution if nothing to do",
+          "Variable": "$.classify_result.Payload.summary.auto_delete",
+          "NumericGreaterThan": 0,
+          "Next": "SendApprovalRequest"
+        },
+        {
+          "Variable": "$.classify_result.Payload.summary.approval_required",
+          "NumericGreaterThan": 0,
+          "Next": "SendApprovalRequest"
+        }
+      ],
+      "Default": "SendNoActionReport"
+    },
+
+    "SendApprovalRequest": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish.waitForTaskToken",
+      "HeartbeatSeconds": 172800,
+      "Comment": "Publish approval request and wait up to 48 hours for human response",
+      "Parameters": {
+        "TopicArn": "${ApprovalSNSTopicArn}",
+        "Message": {
+          "Input.$": "States.JsonToString($.classify_result.Payload)",
+          "TaskToken.$": "$$.Task.Token",
+          "ApprovalRequired": true
+        },
+        "Subject": "ACTION REQUIRED: Cloud Cost Optimization — Approval Needed"
+      },
+      "ResultPath": "$.approval_result",
+      "Next": "ExecuteActions",
+      "Catch": [
+        {
+          "ErrorEquals": ["States.HeartbeatTimeout"],
+          "Next": "ApprovalTimeout",
+          "ResultPath": "$.error"
+        },
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+
+    "ExecuteActions": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ExecuteActionsLambdaArn}",
+        "Payload": {
+          "run_date.$":          "$.collect_result.Payload.run_date",
+          "auto_resources.$":    "$.classify_result.Payload.auto_delete",
+          "approved_resources.$":"$.approval_result.approved_resources"
+        }
+      },
+      "ResultPath": "$.execute_result",
+      "Next": "SendCompletionReport",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException"],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 2,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "NotifyFailure",
+          "ResultPath": "$.error"
+        }
+      ]
+    },
+
+    "SendCompletionReport": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationSNSTopicArn}",
+        "Subject": "Cost Optimization Run Complete",
+        "Message.$": "States.JsonToString($.execute_result.Payload)"
+      },
+      "End": true
+    },
+
+    "SendNoActionReport": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationSNSTopicArn}",
+        "Subject": "Cost Optimization — No Actionable Resources Found",
+        "Message": "Monthly cost optimization scan complete. No idle or orphaned resources detected."
+      },
+      "End": true
+    },
+
+    "ApprovalTimeout": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationSNSTopicArn}",
+        "Subject": "Cost Optimization — Approval Window Expired",
+        "Message": "The 48-hour approval window elapsed with no response. No actions were executed. Re-run next month."
+      },
+      "End": true
+    },
+
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${NotificationSNSTopicArn}",
+        "Subject": "Cost Optimization — Pipeline Failure",
+        "Message.$": "States.JsonToString($.error)"
+      },
+      "Next": "PipelineFailed"
+    },
+
+    "PipelineFailed": {
+      "Type": "Fail",
+      "Error": "PipelineError",
+      "Cause": "Cost optimization pipeline encountered an unrecoverable error. Check CloudWatch logs."
+    }
+  }
+}

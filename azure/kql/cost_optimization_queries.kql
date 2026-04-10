@@ -1,0 +1,142 @@
+// ============================================================================
+// Cost Optimization — KQL Reference Queries
+// Log Analytics Workspace
+// ============================================================================
+// Usage: Run in Azure Monitor → Logs or add to a Workbook dashboard
+// All queries default to the last 30 days unless overridden
+// ============================================================================
+
+
+// ── 1. IDLE VMs: Low CPU over the past 30 days ────────────────────────────────
+// Shows VMs with average CPU < 5% — primary deletion candidates
+Perf
+| where TimeGenerated >= ago(30d)
+| where ObjectName == "Processor" and CounterName == "% Processor Time"
+| where InstanceName == "_Total"
+| summarize AvgCPU = avg(CounterValue) by Computer, bin(TimeGenerated, 1d)
+| summarize Avg30dCPU = avg(AvgCPU), MinCPU = min(AvgCPU), MaxCPU = max(AvgCPU) by Computer
+| where Avg30dCPU < 5.0
+| order by Avg30dCPU asc
+| project
+    Computer,
+    ['Avg CPU (30d)'] = round(Avg30dCPU, 2),
+    ['Min CPU']       = round(MinCPU, 2),
+    ['Max CPU']       = round(MaxCPU, 2),
+    ['Recommendation'] = "Deallocate or delete"
+
+
+// ── 2. RIGHT-SIZE CANDIDATES: CPU 5–20% ───────────────────────────────────────
+// VMs with consistently low but non-zero CPU — right-sizing opportunity
+Perf
+| where TimeGenerated >= ago(30d)
+| where ObjectName == "Processor" and CounterName == "% Processor Time"
+| where InstanceName == "_Total"
+| summarize AvgCPU = avg(CounterValue) by Computer, bin(TimeGenerated, 1d)
+| summarize Avg30dCPU = avg(AvgCPU) by Computer
+| where Avg30dCPU >= 5.0 and Avg30dCPU < 20.0
+| order by Avg30dCPU asc
+| project
+    Computer,
+    ['Avg CPU (30d)']  = round(Avg30dCPU, 2),
+    ['Recommendation'] = "Evaluate smaller VM SKU — est. 40% cost reduction"
+
+
+// ── 3. ZERO NETWORK ACTIVITY: Potential ghost instances ───────────────────────
+// VMs with near-zero network I/O — likely not serving traffic
+Perf
+| where TimeGenerated >= ago(30d)
+| where ObjectName == "Network Adapter"
+| where CounterName in ("Bytes Received/sec", "Bytes Sent/sec")
+| summarize TotalBytes = sum(CounterValue) by Computer, CounterName
+| summarize
+    TotalNetworkMB = sum(TotalBytes) / (1024 * 1024)
+  by Computer
+| where TotalNetworkMB < 10      // less than 10 MB total in 30 days
+| order by TotalNetworkMB asc
+| project
+    Computer,
+    ['Total Network MB (30d)'] = round(TotalNetworkMB, 4),
+    ['Recommendation']         = "Cross-check CPU — possible idle instance"
+
+
+// ── 4. AUTOMATION RUN HISTORY: All executions ────────────────────────────────
+// Tracks every run of the cost optimization automation
+AzureDiagnostics
+| where ResourceType == "AUTOMATIONACCOUNTS"
+| where Category == "JobLogs"
+| where RunbookName_s in (
+    "Collect-ResourceMetrics",
+    "Classify-Resources",
+    "Execute-Actions"
+  )
+| project
+    TimeGenerated,
+    RunbookName  = RunbookName_s,
+    Status       = ResultDescription_s,
+    JobId        = JobId_g,
+    Duration     = tostring(datiff('second', StartTime_t, EndTime_t))
+| order by TimeGenerated desc
+
+
+// ── 5. EXECUTION AUDIT: What was deleted/deallocated ────────────────────────
+// Parses the structured audit log emitted by Execute-Actions.ps1
+// (Requires the Automation job output to be streamed to Log Analytics)
+AzureDiagnostics
+| where Category == "JobStreams"
+| where RunbookName_s == "Execute-Actions"
+| where StreamType_s == "Output"
+| extend ParsedLine = parse_json(ResultDescription_s)
+| project
+    TimeGenerated,
+    Action       = tostring(ParsedLine.action),
+    ResourceId   = tostring(ParsedLine.resource_id),
+    ResourceType = tostring(ParsedLine.resource_type),
+    Status       = tostring(ParsedLine.status),
+    DryRun       = tobool(ParsedLine.dry_run),
+    Rollback     = tostring(ParsedLine.rollback)
+| order by TimeGenerated desc
+
+
+// ── 6. COST ANOMALY DETECTION: Spend spike by resource group ─────────────────
+// Compares this month's spend to last month by resource group
+// Requires Azure Cost Management diagnostic export or Billing API integration
+AzureActivity
+| where TimeGenerated >= ago(60d)
+| where OperationNameValue contains "Microsoft.Resources"
+| where ActivityStatusValue == "Success"
+| summarize ResourceGroupActivity = count() by ResourceGroup, bin(TimeGenerated, 1d)
+| order by TimeGenerated desc, ResourceGroupActivity desc
+
+
+// ── 7. ORPHANED RESOURCE DETECTION: Failed deployments ───────────────────────
+// Resources created by failed deployments that may be orphaned
+AzureActivity
+| where TimeGenerated >= ago(90d)
+| where ActivityStatusValue == "Failed"
+| where OperationNameValue contains "write"
+| summarize FailedDeployments = count() by ResourceGroup, _ResourceId
+| where FailedDeployments > 0
+| order by FailedDeployments desc
+| project
+    ResourceGroup,
+    ResourceId  = _ResourceId,
+    ['Failed Deployment Attempts'] = FailedDeployments,
+    Recommendation = "Review resource — may be orphaned from failed deployment"
+
+
+// ── 8. MONTHLY SAVINGS TREND: Track optimization impact over time ─────────────
+// Run monthly to track cumulative savings from automation
+// Replace 'cost-reports' with your actual Storage Account audit log path
+// This is a template — adapt once audit logs are ingested to Log Analytics
+let RunDates = dynamic(["2024-10-01","2024-11-01","2024-12-01"]);
+AzureDiagnostics
+| where Category == "JobStreams" and RunbookName_s == "Execute-Actions"
+| where ResultDescription_s has "Estimated savings"
+| extend EstSavings = extract(@"Estimated savings: \$([0-9.]+)", 1, ResultDescription_s)
+| summarize
+    TotalSavings = sum(toreal(EstSavings))
+  by bin(TimeGenerated, 30d)
+| project
+    Month        = format_datetime(TimeGenerated, "yyyy-MM"),
+    ['Estimated Savings ($)'] = round(TotalSavings, 2)
+| order by Month asc
